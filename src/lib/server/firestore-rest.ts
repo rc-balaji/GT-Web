@@ -100,11 +100,14 @@ async function firestoreFetch(
     if (status === "PERMISSION_DENIED") {
       throw new ApiError(
         403,
-        "Firestore denied access. In Firebase Console, confirm FIREBASE_PROJECT_ID is the same project as this account, then publish firestore/firestore.rules (firebase deploy --only firestore:rules --project <project-id>). The rules must remain owner-only; no service account is needed.",
+        `Firestore denied access for project ${projectId()}. From this repository, publish the owner-only rules with: firebase deploy --only firestore:rules --project ${projectId()}. Also confirm this project has the (default) Firestore database and matches the Firebase Web API key used for sign-in. Then sign out and sign in again.`,
       );
     }
     if (status === "NOT_FOUND") {
-      throw new ApiError(404, "Firestore database or record was not found. Create the Cloud Firestore database in Firebase Console.");
+      throw new ApiError(
+        404,
+        "Firestore could not find this database or record. Confirm FIREBASE_PROJECT_ID matches the project in Firebase Console. In that project, open Firestore Database and create the (default) database in Native mode if it is missing. If the database already exists, confirm the workout record still exists.",
+      );
     }
     if (status === "FAILED_PRECONDITION") {
       throw new ApiError(400, `Firestore setup is incomplete: ${message}`);

@@ -23,7 +23,7 @@ Official Firebase documentation confirms that Firestore REST accepts Firebase Au
 Open Firebase Console and select project `gym-track-8c42d`.
 
 1. **Authentication → Sign-in method:** enable **Email/Password**.
-2. **Firestore Database:** create a database if one does not already exist.
+2. **Firestore Database:** create the `(default)` database in **Native mode** if one does not already exist.
 3. **Project settings → General → Your apps:** select the Web App and copy its current Firebase configuration.
 4. In Google Cloud Console for the same project, confirm **Identity Toolkit API** and **Cloud Firestore API** are enabled. If your API key has API restrictions, allow Identity Toolkit API for the Auth REST calls. Do not restrict the key to browser HTTP referrers when the calls originate from the Next.js server.
 5. Publish the included Firestore rules (step 3 below).
