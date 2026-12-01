@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // All application data access is performed by the authenticated Next.js
+    // server using Firebase Admin SDK. Deny direct client SDK reads/writes.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
