@@ -98,7 +98,10 @@ async function firestoreFetch(
     console.error("[Firestore REST Error]", { httpStatus: response.status, status, message });
     if (status === "UNAUTHENTICATED") throw new ApiError(401, "Your session has expired. Please sign in again.");
     if (status === "PERMISSION_DENIED") {
-      throw new ApiError(403, "Firestore denied access. Publish the included firestore/firestore.rules and confirm the user is signed in.");
+      throw new ApiError(
+        403,
+        "Firestore denied access. In Firebase Console, confirm FIREBASE_PROJECT_ID is the same project as this account, then publish firestore/firestore.rules (firebase deploy --only firestore:rules --project <project-id>). The rules must remain owner-only; no service account is needed.",
+      );
     }
     if (status === "NOT_FOUND") {
       throw new ApiError(404, "Firestore database or record was not found. Create the Cloud Firestore database in Firebase Console.");
@@ -152,6 +155,50 @@ export async function createUserDocument(
     body: JSON.stringify({ fields }),
   }) as FirestoreDocument;
   return documentFromWire(document);
+}
+
+export async function importUserWorkouts(
+  user: AuthenticatedUser,
+  workouts: Array<{
+    id?: string;
+    dateKey: string;
+    title: string;
+    exercises: string;
+    durationMinutes: number;
+    notes: string;
+  }>,
+) {
+  const now = new Date().toISOString();
+  const writes = workouts.map((workout) => {
+    const { id: existingId, ...payload } = workout;
+    const id = existingId || randomUUID().replace(/-/g, "");
+    const isUpdate = Boolean(existingId);
+    const fields = isUpdate
+      ? { ...payload, updatedAt: now }
+      : { ...payload, createdAt: now, updatedAt: now };
+    return {
+      update: {
+        name: `${collectionPath(user.uid, "workouts")}/${encodeURIComponent(id)}`,
+        fields: toFirestoreFields(fields),
+      },
+      ...(isUpdate ? { updateMask: { fieldPaths: Object.keys(fields) } } : {}),
+      currentDocument: isUpdate ? { exists: true } : { exists: false },
+    };
+  });
+
+  await firestoreFetch(user, `${BASE}/projects/${projectId()}/databases/(default)/documents:commit`, {
+    method: "POST",
+    body: JSON.stringify({ writes }),
+  });
+
+  return workouts.map((workout, index) => ({
+    id: workout.id || writes[index].update.name.split("/").at(-1) || "",
+    dateKey: workout.dateKey,
+    title: workout.title,
+    exercises: workout.exercises,
+    durationMinutes: workout.durationMinutes,
+    notes: workout.notes,
+  }));
 }
 
 export async function updateUserDocument(

@@ -101,6 +101,10 @@ The rules allow a signed-in user to read/write only:
 
 All other Firestore paths are denied.
 
+### If Firestore says `PERMISSION_DENIED`
+
+Confirm `FIREBASE_PROJECT_ID` points to the same Firebase project where the signed-in account and Firestore database live, then publish the rules above to that project. The Next.js server returns a deployment command with the actual error. Do not loosen the owner-only rules or add a service account; this app uses the signed-in user's Firebase ID token.
+
 ## 4. Vercel deployment
 
 1. Push this folder's contents to the root of a GitHub repository, e.g. `gym-tracker-web`.
@@ -133,6 +137,7 @@ All endpoints are served by this Next.js deployment, so Flutter and the website 
 | POST | `/api/auth/refresh` | Refresh the Firebase ID token |
 | POST | `/api/auth/logout` | Return logout acknowledgment; clients clear local tokens |
 | GET / POST | `/api/workouts` | List/create workouts |
+| POST | `/api/workouts/import` | Atomically create or update up to 100 workouts from JSON |
 | PATCH / DELETE | `/api/workouts/{id}` | Update/delete workout |
 | GET / POST | `/api/weights` | List/create weigh-ins |
 | PATCH / DELETE | `/api/weights/{id}` | Update/delete weigh-in |
@@ -155,6 +160,8 @@ users/{firebaseAuthUid}/workouts/{workoutId}
 users/{firebaseAuthUid}/weights/{weightId}
   dateKey, weightKg, note, createdAt, updatedAt
 ```
+
+The workout log can import a JSON object with a `workouts` array (or a bare array). Each item uses `dateKey`, `title`, `exercises`, `durationMinutes`, and `notes`. Include an existing workout's `id` to update it; omit `id` to create a new workout. The import preview also lets you select an existing workout to update before saving.
 
 ### Logout behavior
 

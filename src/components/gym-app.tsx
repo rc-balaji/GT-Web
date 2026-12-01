@@ -1,20 +1,83 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import {
   Activity, CalendarDays, Check, Clock3, Dumbbell, Flame, LogOut, Plus, Scale,
-  ShieldCheck, Sparkles, Trash2, X, Pencil, Copy, LayoutDashboard,
+  ShieldCheck, Sparkles, Trash2, X, Pencil, Copy, LayoutDashboard, FileUp, Download, Upload,
 } from "lucide-react";
 import { apiRequest, authenticate, clearSession, getSession, signOutFromServer } from "@/lib/api";
 import type { SessionUser } from "@/lib/api";
 import { formatDate, localDateKey } from "@/lib/date";
 
 type Workout = { id: string; dateKey: string; title: string; exercises: string; durationMinutes: number; notes: string };
+type WorkoutImportDraft = { dateKey: string; title: string; exercises: string; durationMinutes: string; notes: string; targetId: string };
 type WeightEntry = { id: string; dateKey: string; weightKg: number; note: string };
 type Tab = "overview" | "workouts" | "weight";
 const blankWorkout = () => ({ dateKey: localDateKey(), title: "", exercises: "", durationMinutes: "60", notes: "" });
 const blankWeight = () => ({ dateKey: localDateKey(), weightKg: "", note: "" });
+const workoutImportPrompt = `Turn my workout notes into JSON for FORM Gym Tracker. Return only valid JSON with no markdown or extra text, using exactly this shape:
+{
+  "workouts": [
+    {
+      "dateKey": "YYYY-MM-DD",
+      "title": "Workout name",
+      "exercises": "Exercise — sets × reps @ weight (one exercise per line)",
+      "durationMinutes": 60,
+      "notes": ""
+    }
+  ]
+}
+Use a real calendar date in YYYY-MM-DD format, a whole-number duration from 0 to 1440, and text for exercises and notes. Do not invent dates, weights, reps, or other workout details; ask me if a required date or workout name is missing. Include "id" only when I provide the exact id of an existing workout that I want to update. Otherwise omit "id" to create a new workout.`;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseWorkoutImport(source: string, existing: Workout[]): WorkoutImportDraft[] {
+  if (source.length > 500_000) throw new Error("JSON file is too large (maximum 500 KB).");
+  const parsed: unknown = JSON.parse(source);
+  const records = Array.isArray(parsed) ? parsed : isRecord(parsed) ? parsed.workouts : undefined;
+  if (!Array.isArray(records) || records.length < 1 || records.length > 100) {
+    throw new Error('JSON must contain between 1 and 100 workouts, either as an array or under "workouts".');
+  }
+
+  return records.map((value, index) => {
+    if (!isRecord(value)) throw new Error(`Workout ${index + 1} must be a JSON object.`);
+    const dateKey = value.dateKey;
+    if (typeof dateKey !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      throw new Error(`Workout ${index + 1} needs a dateKey in YYYY-MM-DD format.`);
+    }
+    const [year, month, day] = dateKey.split("-").map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+      throw new Error(`Workout ${index + 1} has an invalid calendar date.`);
+    }
+    if (typeof value.title !== "string" || !value.title.trim() || value.title.length > 100) {
+      throw new Error(`Workout ${index + 1} needs a name of 1–100 characters.`);
+    }
+    const exercises = value.exercises ?? "";
+    const notes = value.notes ?? "";
+    const duration = value.durationMinutes ?? 0;
+    if (typeof exercises !== "string" || exercises.length > 12000) {
+      throw new Error(`Workout ${index + 1} exercises must be text no longer than 12,000 characters.`);
+    }
+    if (typeof notes !== "string" || notes.length > 3000) {
+      throw new Error(`Workout ${index + 1} notes must be text no longer than 3,000 characters.`);
+    }
+    if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 0 || duration > 1440) {
+      throw new Error(`Workout ${index + 1} duration must be a whole number from 0 to 1440.`);
+    }
+    let targetId = "";
+    if (value.id !== undefined && value.id !== "") {
+      if (typeof value.id !== "string" || !existing.some((workout) => workout.id === value.id)) {
+        throw new Error(`Workout ${index + 1} has an id that is not in your workout log.`);
+      }
+      targetId = value.id;
+    }
+    return { dateKey, title: value.title.trim(), exercises, durationMinutes: String(duration), notes, targetId };
+  });
+}
 
 function AuthScreen() {
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -57,6 +120,9 @@ export default function GymApp() {
   const [editingWeight, setEditingWeight] = useState<WeightEntry | null>(null);
   const [workoutForm, setWorkoutForm] = useState(blankWorkout); const [weightForm, setWeightForm] = useState(blankWeight);
   const [toast, setToast] = useState(""); const [workoutFilter, setWorkoutFilter] = useState("all"); const [saving, setSaving] = useState(false);
+  const [importJson, setImportJson] = useState(""); const [importDrafts, setImportDrafts] = useState<WorkoutImportDraft[]>([]);
+  const [importError, setImportError] = useState(""); const [importing, setImporting] = useState(false);
+  const [syncError, setSyncError] = useState("");
 
   useEffect(() => {
     const sync = () => setUser(getSession()?.user ?? null);
@@ -66,7 +132,7 @@ export default function GymApp() {
   }, []);
 
   useEffect(() => {
-    if (!user) { setWorkouts([]); setWeights([]); return; }
+    if (!user) { setWorkouts([]); setWeights([]); setSyncError(""); return; }
     let alive = true;
     const load = async () => {
       try {
@@ -74,9 +140,11 @@ export default function GymApp() {
           apiRequest<{ items: Workout[] }>("/api/workouts"),
           apiRequest<{ items: WeightEntry[] }>("/api/weights"),
         ]);
-        if (alive) { setWorkouts(workoutResult.items); setWeights(weightResult.items); }
+        if (alive) { setWorkouts(workoutResult.items); setWeights(weightResult.items); setSyncError(""); }
       } catch (error) {
-        if (alive && error instanceof Error && /sign in|session has expired/i.test(error.message)) clearSession();
+        if (!alive) return;
+        if (error instanceof Error && /sign in|session has expired/i.test(error.message)) clearSession();
+        else setSyncError(error instanceof Error ? error.message : "Could not load your workout data.");
       }
     };
     void load();
@@ -109,6 +177,68 @@ export default function GymApp() {
     try { await apiRequest(editingWeight ? `/api/weights/${editingWeight.id}` : "/api/weights", { method: editingWeight ? "PATCH" : "POST", body: payload }); setWeightModal(false); notify(editingWeight?"Weight entry updated":"Weight saved"); const result = await apiRequest<{items:WeightEntry[] }>("/api/weights"); setWeights(result.items); }
     catch (error) { notify(error instanceof Error ? error.message : "Could not save weight."); } finally { setSaving(false); }
   }
+  function previewWorkoutJson(source: string) {
+    setImportJson(source);
+    try {
+      setImportDrafts(parseWorkoutImport(source, workouts));
+      setImportError("");
+    } catch (error) {
+      setImportDrafts([]);
+      setImportError(error instanceof Error ? error.message : "Could not read this JSON.");
+    }
+  }
+  async function loadWorkoutFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    try { previewWorkoutJson(await file.text()); }
+    catch (error) { setImportError(error instanceof Error ? error.message : "Could not read this file."); }
+  }
+  async function copyWorkoutPrompt() {
+    try { await navigator.clipboard.writeText(workoutImportPrompt); notify("AI prompt copied"); }
+    catch { notify("Clipboard permission unavailable"); }
+  }
+  function downloadWorkoutsJson() {
+    const data = { workouts: workouts.map(({ id, dateKey, title, exercises, durationMinutes, notes }) => ({ id, dateKey, title, exercises, durationMinutes, notes })) };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `form-workouts-${localDateKey()}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    notify("Workout JSON downloaded");
+  }
+  async function importWorkouts() {
+    const targetIds = importDrafts.map((draft) => draft.targetId).filter(Boolean);
+    if (new Set(targetIds).size !== targetIds.length) {
+      setImportError("Choose a different existing workout for each update.");
+      return;
+    }
+    setImporting(true);
+    try {
+      const { items } = await apiRequest<{ items: Workout[] }>("/api/workouts/import", {
+        method: "POST",
+        body: {
+          workouts: importDrafts.map(({ targetId, durationMinutes, ...draft }) => ({
+            ...draft,
+            durationMinutes: Number(durationMinutes),
+            ...(targetId ? { id: targetId } : {}),
+          })),
+        },
+      });
+      setWorkouts((current) => {
+        const byId = new Map(current.map((workout) => [workout.id, workout]));
+        for (const item of items) byId.set(item.id, item);
+        return [...byId.values()].sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+      });
+      setImportDrafts([]);
+      setImportJson("");
+      setImportError("");
+      notify(`${items.length} workout${items.length === 1 ? "" : "s"} imported`);
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : "Could not import workouts.");
+    } finally { setImporting(false); }
+  }
   async function removeWorkout(item:Workout) { if(!window.confirm(`Delete “${item.title}” from ${formatDate(item.dateKey)}?`))return; try { await apiRequest(`/api/workouts/${item.id}`,{method:"DELETE"}); setWorkouts(items=>items.filter(w=>w.id!==item.id)); notify("Workout deleted"); } catch { notify("Could not delete workout."); } }
   async function removeWeight(item:WeightEntry) { if(!window.confirm(`Delete the ${item.weightKg} kg entry?`))return; try { await apiRequest(`/api/weights/${item.id}`,{method:"DELETE"}); setWeights(items=>items.filter(w=>w.id!==item.id)); notify("Weight entry deleted"); } catch { notify("Could not delete weight entry."); } }
   async function copyWorkout(item:Workout) { const text = `WORKOUT — ${formatDate(item.dateKey)}\n${item.title}\n\n${item.exercises || "No exercise details added."}\n\nDuration: ${item.durationMinutes} min${item.notes ? `\nNotes: ${item.notes}` : ""}\n\nLogged with FORM Gym Tracker`; try { await navigator.clipboard.writeText(text); notify("Workout copied — ready to share"); } catch { notify("Clipboard permission unavailable"); } }
@@ -123,6 +253,7 @@ export default function GymApp() {
     </nav><div className="sidebar-bottom"><div className="sidebar-tip"><Sparkles size={17}/><b>Small steps.<br/>Strong results.</b><span>Consistency beats intensity.</span></div><div className="profile-row"><div className="avatar">{(user.displayName || user.email || "U").slice(0,1).toUpperCase()}</div><div className="profile-copy"><b>{user.displayName || "Athlete"}</b><small>{user.email}</small></div><button className="icon-btn logout" title="Sign out" onClick={signOutLocal}><LogOut size={17}/></button></div></div></aside>
     <main className="main-area"><header className="topbar"><div className="topbar-mobile-brand">FORM<span>.</span></div><div className="breadcrumb">MY TRAINING <span>/</span> <b>{tab.toUpperCase()}</b></div><div className="topbar-right"><span className="sync-indicator"><i/> AUTO SYNC</span><span className="top-date"><CalendarDays size={15}/> {new Intl.DateTimeFormat("en-IN",{weekday:"short",day:"numeric",month:"short"}).format(now)}</span><div className="avatar small-avatar">{(user.displayName || user.email || "U").slice(0,1).toUpperCase()}</div></div></header>
       <div className="content-wrap">
+        {syncError&&<div className="error-box sync-error" role="alert">{syncError}</div>}
         {tab === "overview" && <>
           <section className="welcome-row"><div><span className="eyebrow muted">{new Intl.DateTimeFormat("en-IN",{weekday:"long",month:"long",day:"numeric"}).format(now).toUpperCase()}</span><h1>Keep showing up<span className="lime-period">.</span></h1><p>Your progress is built one session at a time. Here's your snapshot.</p></div><button className="primary-btn" onClick={()=>openWorkout()}><Plus size={18}/> Log workout</button></section>
           <section className="stats-grid"><StatCard label="TOTAL WORKOUTS" value={workouts.length} hint={`${thisMonthCount} sessions this month`} icon={Dumbbell}/><StatCard label="THIS WEEK" value={weeklyWorkouts} unit=" sessions" hint="Monday to today" icon={Activity} tone="violet"/><StatCard label="CURRENT WEIGHT" value={latestWeight?latestWeight.weightKg.toFixed(1):"—"} unit={latestWeight?" kg":""} hint={latestWeight?`Updated ${formatDate(latestWeight.dateKey)}`:"Add your first weigh-in"} icon={Scale} tone="blue"/><StatCard label="DAY STREAK" value={streak} unit=" days" hint={streak?"You're building momentum":"Start a new streak today"} icon={Flame} tone="orange"/></section>
@@ -130,7 +261,9 @@ export default function GymApp() {
             <article className="panel weight-panel"><div className="panel-head"><div><span className="eyebrow muted">BODY METRICS</span><h3>Weight overview</h3></div><button className="text-btn" onClick={()=>setTab("weight")}>View history ↗</button></div>{latestWeight?<><div className="weight-main"><strong>{latestWeight.weightKg.toFixed(1)}</strong><span>kg</span>{weightDelta!==null&&<span className={`weight-change ${weightDelta<=0?"down":"up"}`}>{weightDelta>0?"+":""}{weightDelta.toFixed(1)} kg <small>vs previous</small></span>}</div><div className="mini-weight-chart">{weights.slice(0,7).reverse().map((w)=>{const vals=weights.slice(0,7).map(x=>x.weightKg);const min=Math.min(...vals),max=Math.max(...vals);const pct=max===min?55:18+((w.weightKg-min)/(max-min))*68;return <div key={w.id} className="mini-weight-bar" style={{height:`${pct}%`}} title={`${w.weightKg} kg · ${formatDate(w.dateKey)}`}/>})}</div><div className="chart-caption"><span>RECENT ENTRIES</span><span>{weights.length} TOTAL</span></div></>:<div className="empty-weight"><div className="empty-orbit"><Scale size={24}/></div><b>Your progress starts here.</b><span>Log your weight to see your trend.</span><button className="outline-btn" onClick={()=>openWeight()}><Plus size={15}/> Add weight</button></div>}</article></section>
           <section className="panel recent-panel"><div className="panel-head"><div><span className="eyebrow muted">YOUR LOGBOOK</span><h3>Recent workouts</h3></div><button className="text-btn" onClick={()=>setTab("workouts")}>All workouts ↗</button></div>{workouts.length?<div className="recent-list">{workouts.slice(0,4).map(w=><WorkoutRow key={w.id} item={w} onEdit={()=>openWorkout(w)} onDelete={()=>removeWorkout(w)} onCopy={()=>copyWorkout(w)}/>)}</div>:<EmptyLog onAdd={()=>openWorkout()} label="No workouts logged yet" detail="Your first session is one tap away."/>}</section>
         </>}
-        {tab === "workouts" && <section className="page-section"><div className="page-title-row"><div><span className="eyebrow muted">THE WORK</span><h1>Workout log<span className="lime-period">.</span></h1><p>Every session counts. Keep your history in one place.</p></div><button className="primary-btn" onClick={()=>openWorkout()}><Plus size={18}/> Add workout</button></div><div className="filter-row"><div className="records-count"><b>{workouts.length}</b> TOTAL SESSIONS</div><label className="filter-date"><CalendarDays size={16}/><input type="date" value={workoutFilter==="all"?"":workoutFilter} onChange={e=>setWorkoutFilter(e.target.value||"all")}/>{workoutFilter!=="all"&&<button onClick={()=>setWorkoutFilter("all")} className="clear-filter">Clear</button>}</label></div>{filteredWorkouts.length?<div className="workout-list">{filteredWorkouts.map(w=><WorkoutRow key={w.id} item={w} onEdit={()=>openWorkout(w)} onDelete={()=>removeWorkout(w)} onCopy={()=>copyWorkout(w)}/>)}</div>:<EmptyLog onAdd={()=>openWorkout()} label={workoutFilter==="all"?"Your log is waiting":"No workout on this date"} detail={workoutFilter==="all"?"Add your first session to start building momentum.":"Pick another date or add a missed session."}/>}</section>}
+        {tab === "workouts" && <section className="page-section"><div className="page-title-row"><div><span className="eyebrow muted">THE WORK</span><h1>Workout log<span className="lime-period">.</span></h1><p>Every session counts. Keep your history in one place.</p></div><button className="primary-btn" onClick={()=>openWorkout()}><Plus size={18}/> Add workout</button></div>
+          <section className="import-panel"><div className="import-panel-head"><div><span className="eyebrow muted">AI-READY WORKOUTS</span><h3>Import from JSON</h3></div><button type="button" className="outline-btn" onClick={copyWorkoutPrompt}><Copy size={15}/> Copy AI prompt</button></div><p className="import-description">Copy the prompt into your AI, add what workouts you want to log, then paste or upload its JSON here. Preview and edit every entry before saving.</p><div className="import-prompt-box"><span>GIVE THIS FORMAT TO YOUR AI</span><pre>{workoutImportPrompt}</pre></div><div className="import-tools"><label className="outline-btn import-file-btn"><FileUp size={16}/> Choose JSON file<input type="file" accept=".json,application/json" onChange={loadWorkoutFile}/></label><button type="button" className="outline-btn" onClick={downloadWorkoutsJson} disabled={!workouts.length}><Download size={15}/> Export workouts</button></div><label className="import-json-label">Paste or edit JSON<textarea value={importJson} onChange={(event)=>{setImportJson(event.target.value);setImportDrafts([]);setImportError("");}} placeholder={'{"workouts":[{"dateKey":"2026-12-01","title":"Push day","exercises":"Bench press — 3 × 10 @ 40 kg","durationMinutes":60,"notes":""}]}'}/></label><div className="import-actions"><button type="button" className="outline-btn" onClick={()=>previewWorkoutJson(importJson)} disabled={!importJson.trim()}><Check size={15}/> Preview JSON</button>{importDrafts.length>0&&<span className="import-count">{importDrafts.length} ready to import</span>}</div>{importError&&<div className="error-box import-error">{importError}</div>}{importDrafts.length>0&&<div className="import-preview"><h4>Preview — edit before importing</h4>{importDrafts.map((draft,index)=><article className="import-preview-card" key={`${index}-${draft.targetId}`}><div className="import-preview-head"><b>Workout {index+1}</b><label>Import as<select value={draft.targetId} onChange={(event)=>setImportDrafts((current)=>current.map((item,itemIndex)=>itemIndex===index?{...item,targetId:event.target.value}:item))}><option value="">New workout</option>{workouts.map((workout)=><option value={workout.id} key={workout.id}>Update: {workout.title} · {workout.dateKey}</option>)}</select></label></div><div className="import-preview-grid"><label>Date<input type="date" value={draft.dateKey} onChange={(event)=>setImportDrafts((current)=>current.map((item,itemIndex)=>itemIndex===index?{...item,dateKey:event.target.value}:item))}/></label><label>Workout name<input value={draft.title} maxLength={100} onChange={(event)=>setImportDrafts((current)=>current.map((item,itemIndex)=>itemIndex===index?{...item,title:event.target.value}:item))}/></label><label>Duration (minutes)<input type="number" min="0" max="1440" value={draft.durationMinutes} onChange={(event)=>setImportDrafts((current)=>current.map((item,itemIndex)=>itemIndex===index?{...item,durationMinutes:event.target.value}:item))}/></label><label>Notes<input value={draft.notes} maxLength={3000} onChange={(event)=>setImportDrafts((current)=>current.map((item,itemIndex)=>itemIndex===index?{...item,notes:event.target.value}:item))}/></label><label className="import-exercises">Exercises & sets<textarea rows={3} value={draft.exercises} maxLength={12000} onChange={(event)=>setImportDrafts((current)=>current.map((item,itemIndex)=>itemIndex===index?{...item,exercises:event.target.value}:item))}/></label></div></article>)}<button type="button" className="primary-btn import-submit" onClick={importWorkouts} disabled={importing}>{importing?"Importing…":<><Upload size={16}/> Import {importDrafts.length} workout{importDrafts.length===1?"":"s"}</>}</button></div>}</section>
+          <div className="filter-row"><div className="records-count"><b>{workouts.length}</b> TOTAL SESSIONS</div><label className="filter-date"><CalendarDays size={16}/><input type="date" value={workoutFilter==="all"?"":workoutFilter} onChange={e=>setWorkoutFilter(e.target.value||"all")}/>{workoutFilter!=="all"&&<button onClick={()=>setWorkoutFilter("all")} className="clear-filter">Clear</button>}</label></div>{filteredWorkouts.length?<div className="workout-list">{filteredWorkouts.map(w=><WorkoutRow key={w.id} item={w} onEdit={()=>openWorkout(w)} onDelete={()=>removeWorkout(w)} onCopy={()=>copyWorkout(w)}/>)}</div>:<EmptyLog onAdd={()=>openWorkout()} label={workoutFilter==="all"?"Your log is waiting":"No workout on this date"} detail={workoutFilter==="all"?"Add your first session to start building momentum.":"Pick another date or add a missed session."}/>}</section>}
         {tab === "weight" && <section className="page-section"><div className="page-title-row"><div><span className="eyebrow muted">BODY METRICS</span><h1>Weight tracker<span className="lime-period">.</span></h1><p>Track the trend, not just the number.</p></div><button className="primary-btn" onClick={()=>openWeight()}><Plus size={18}/> Add weight</button></div><div className="weight-summary-grid"><div className="panel weight-highlight"><span className="eyebrow muted">LATEST RECORDED</span><div className="weight-big">{latestWeight?latestWeight.weightKg.toFixed(1):"—"}<small>kg</small></div><span className="muted">{latestWeight?formatDate(latestWeight.dateKey):"No entries yet"}</span></div><div className="panel weight-highlight"><span className="eyebrow muted">CHANGE FROM PREVIOUS</span><div className={`weight-big ${weightDelta===null?"":weightDelta<=0?"positive":"negative"}`}>{weightDelta===null?"—":`${weightDelta>0?"+":""}${weightDelta.toFixed(1)}`}<small>kg</small></div><span className="muted">{weightDelta===null?"Add another entry to compare":"Compared with your previous entry"}</span></div><div className="panel weight-highlight"><span className="eyebrow muted">TOTAL ENTRIES</span><div className="weight-big">{weights.length}</div><span className="muted">Recorded weigh-ins</span></div></div><div className="panel table-panel"><div className="panel-head"><div><span className="eyebrow muted">HISTORY</span><h3>All weight entries</h3></div></div>{weights.length?<div className="weight-table">{weights.map(w=><div className="weight-row" key={w.id}><div className="weight-date"><span className="date-icon"><Scale size={17}/></span><div><b>{formatDate(w.dateKey)}</b><small>{w.note||"Body weight"}</small></div></div><strong>{w.weightKg.toFixed(1)} <small>kg</small></strong><div className="row-actions"><button className="icon-btn" onClick={()=>openWeight(w)} title="Edit"><Pencil size={16}/></button><button className="icon-btn danger" onClick={()=>removeWeight(w)} title="Delete"><Trash2 size={16}/></button></div></div>)}</div>:<EmptyLog onAdd={()=>openWeight()} label="No weigh-ins yet" detail="Add your first weight entry to start tracking."/>}</div></section>}
       </div><footer className="app-footer"><span>FORM <i>·</i> TRAIN WITH INTENTION</span><span>YOUR DATA, YOUR JOURNEY <ShieldCheck size={13}/></span></footer></main>
     <nav className="mobile-nav"><button className={tab==="overview"?"active":""} onClick={()=>setTab("overview")}><LayoutDashboard size={19}/><span>Home</span></button><button className={tab==="workouts"?"active":""} onClick={()=>setTab("workouts")}><Dumbbell size={19}/><span>Workouts</span></button><button className={tab==="weight"?"active":""} onClick={()=>setTab("weight")}><Scale size={19}/><span>Weight</span></button><button onClick={signOutLocal}><LogOut size={19}/><span>Logout</span></button></nav>
