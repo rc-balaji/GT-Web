@@ -1,19 +1,20 @@
 {
-  "name": "gym-tracker-web",
-  "version": "1.0.0",
+  "name": "form-gym-tracker-nextjs",
+  "version": "2.0.0",
   "private": true,
+  "engines": { "node": ">=20.9.0" },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
     "next": "16.4.6",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "firebase-admin": "^13.5.0",
     "server-only": "^0.0.1"
   },
   "devDependencies": {
